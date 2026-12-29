@@ -53,6 +53,14 @@ public final class VerticalMover {
 
     /** 女仆能不能<b>真的站进</b>这个格子：用包围盒与世界碰撞求交。 */
     public static boolean canStandAt(ServerLevel level, EntityMaid maid, BlockPos feet) {
+        return MiningSafety.floor(level, feet.below()) && bodyFits(level, maid, feet);
+    }
+
+    static boolean bodyFits(ServerLevel level, EntityMaid maid, BlockPos feet) {
+        for (int i = 0; i < requiredHeight(maid); i++) {
+            BlockPos p = feet.above(i);
+            if (!MiningSafety.sealed(level, p) || !isPassable(level, p)) return false;
+        }
         AABB box = maid.getBoundingBox().move(
                 feet.getX() + 0.5D - maid.getX(),
                 feet.getY() - maid.getY(),
@@ -82,7 +90,7 @@ public final class VerticalMover {
         climbDest = dest.immutable();
         driveTicks = 0;
         driveStartY = maid.getY();
-        maid.getJumpControl().jump();
+        if (dest.getY() > maid.getBlockY()) maid.getJumpControl().jump();
     }
 
     /** 已驱动了多少 tick（诊断用）。 */
@@ -108,16 +116,28 @@ public final class VerticalMover {
         if (climbDest == null) {
             return true;
         }
+        if (!canStandAt(level, maid, climbDest)
+                || maid.blockPosition().distSqr(climbDest) > 4) {
+            end();
+            return true;
+        }
         driveTicks++;
 
         double dx = maid.getX() - (climbDest.getX() + 0.5D);
         double dz = maid.getZ() - (climbDest.getZ() + 0.5D);
-        if (maid.blockPosition().getY() >= climbDest.getY() && dx * dx + dz * dz < 0.25D) {
-            end();
-            return true;
+        // 腾空途中脚部已进入目标格时先刹车，落地后才结束接管。
+        // 否则余速可能把女仆带回台阶下，造成反复起跳。
+        if (maid.getY() >= climbDest.getY() && dx * dx + dz * dz < 0.25D) {
+            maid.getNavigation().stop();
+            maid.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
+            maid.getMoveControl().setWantedPosition(maid.getX(), maid.getY(), maid.getZ(), 0);
+            maid.setDeltaMovement(0, maid.getDeltaMovement().y, 0);
+            if (maid.onGround() || maid.isInWater()) {
+                end();
+                return true;
+            }
+            if (driveTicks <= MiningConfig.climbDriveTimeoutTicks()) return false;
         }
-
-        // 别让 MoveToTargetSink 掺和（它会因为拿不到路径而清掉走位目标、停下导航）
         maid.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
         maid.getNavigation().stop();
         maid.getMoveControl().setWantedPosition(
@@ -141,6 +161,7 @@ public final class VerticalMover {
                 return true;
             }
             if (canStandAt(level, maid, dest)) {
+                maid.setDeltaMovement(0, 0, 0);
                 maid.setPos(dest.getX() + 0.5D, dest.getY(), dest.getZ() + 0.5D);
                 // setPos 不清 fallDistance，必须显式重置，否则累积的落差会在下次落地一次性结算
                 maid.resetFallDistance();
@@ -211,6 +232,7 @@ public final class VerticalMover {
      */
     public boolean stepUpHorizontal(ServerLevel level, EntityMaid maid, BlockPos feet, BlockPos stepPos,
                                     int height, ItemStack avoid) {
+        if (!MiningSafety.sealed(level, stepPos) || !MiningSafety.sealed(level, stepPos.above())) return false;
         if (isPassable(level, stepPos)) {
             if (!maid.onGround()) {
                 end();
@@ -235,7 +257,7 @@ public final class VerticalMover {
      */
     public boolean towerUp(ServerLevel level, EntityMaid maid, BlockPos feet, BlockPos dest,
                             ItemStack avoid) {
-        if (!canStandAt(level, maid, dest)) {
+        if (!maid.onGround() || !bodyFits(level, maid, dest)) {
             end();
             return false;
         }
@@ -247,10 +269,12 @@ public final class VerticalMover {
         if (!MiningConfig.scaffoldEnabled()) {
             return false;
         }
+        double x = maid.getX(), y = maid.getY(), z = maid.getZ();
         maid.setPos(dest.getX() + 0.5D, dest.getY(), dest.getZ() + 0.5D);
         maid.resetFallDistance();
         boolean placed = Scaffolder.placeStepBlock(level, maid, feet, avoid);
         end();
+        if (!placed) maid.setPos(x, y, z);
         return placed;
     }
 }

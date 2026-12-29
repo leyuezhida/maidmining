@@ -37,6 +37,12 @@ public class MiningTask implements IMaidTask {
     public static final ResourceLocation UID = ResourceLocation.tryBuild(MaidMiningMod.MOD_ID, "mining");
 
     @Override
+    public boolean enableLookAndRandomWalk(EntityMaid maid) {
+        // 空闲随机漫步会覆盖绕障目标，也可能将女仆带到沟边。
+        return false;
+    }
+
+    @Override
     public ResourceLocation getUid() { return UID; }
 
     @Override

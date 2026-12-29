@@ -82,7 +82,12 @@ public final class Scaffolder {
             }
         }
 
-        level.setBlock(pos, placeState, Block.UPDATE_ALL);
+        if (!level.getBlockState(pos).canBeReplaced()
+                || !level.isUnobstructed(placeState, pos, net.minecraft.world.phys.shapes.CollisionContext.empty())
+                || !level.setBlock(pos, placeState, Block.UPDATE_ALL)) {
+            MaidInventory.insert(maid, stack);
+            return false;
+        }
         maid.swing(InteractionHand.MAIN_HAND);
         return true;
     }

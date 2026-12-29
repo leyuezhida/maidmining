@@ -1,0 +1,9 @@
+Maid Mining 1.1.1
+
+- Follow adjacent ore veins and reserve separate targets when several maids mine together.
+- Check footing before digging down, detour around pits and recover from repeated path failures.
+- Detect spreading lava and falling gravel. Emergency recovery requires a safe loaded landing and does not prevent all damage.
+- Keep overflow out of empty offhands so rubble cannot change the ore filter.
+- Merge nearby drops of common rubble from the same maid and reduce repeated scanning.
+
+Requires Touhou Little Maid 1.5.3+ for the same loader. Replace the previous Maid Mining jar on client and server. Existing 1.1.0 settings carry over.

@@ -41,10 +41,16 @@ import java.util.Set;
  */
 public class MiningTunnelFinder {
 
-    /** 预生成好的、按水平距离从近到远排列的偏移 (dx, dz)。 */
-    private final List<int[]> offsets = new ArrayList<>();
-    /** 生成偏移表时的半径，用于检测配置变化。 */
-    private int offsetsRadius = -1;
+    // MM-104：仅共享最近一种半径的只读偏移表。每个女仆独立推进游标。
+    private record Offset(int dx, int dz) {
+        int distanceSquared() {
+            return dx * dx + dz * dz;
+        }
+    }
+
+    private record SearchOrder(int radius, List<Offset> offsets) {}
+    private static SearchOrder sharedOrder;
+    private SearchOrder order;
     /** 当前扫描到的偏移下标。 */
     private int cursor;
     /** 冷却倒计时。 */
@@ -58,9 +64,6 @@ public class MiningTunnelFinder {
 
     /** 复用的可变坐标：避免每格分配新 BlockPos。 */
     private final BlockPos.MutableBlockPos cursorPos = new BlockPos.MutableBlockPos();
-    /** 复用的目标结果缓冲。 */
-    private BlockPos result;
-
     public MiningTunnelFinder() {
         rebuildOffsetsIfNeeded();
     }
@@ -108,6 +111,10 @@ public class MiningTunnelFinder {
             return Optional.empty();
         }
 
+        var targets = MiningConfig.currentTargetRules();
+        var tools = MiningConfig.currentToolRules();
+        boolean restricted = MiningConfig.respectRestriction() && maid.hasRestriction();
+        List<Offset> offsets = order.offsets();
         int budget = MiningConfig.columnsPerTick();
         for (int i = 0; i < budget; i++) {
             if (cursor >= offsets.size()) {
@@ -116,12 +123,12 @@ public class MiningTunnelFinder {
                 startCooldown();
                 return Optional.empty();
             }
-            int[] off = offsets.get(cursor++);
-            int x = baseX + off[0];
-            int z = baseZ + off[1];
+            Offset off = offsets.get(cursor++);
+            int x = baseX + off.dx();
+            int z = baseZ + off.dz();
 
             // 只找在女仆活动范围内的目标（居家模式下不超出家门范围）
-            if (MiningConfig.respectRestriction() && maid.hasRestriction()) {
+            if (restricted) {
                 cursorPos.set(x, baseY, z);
                 if (!maid.isWithinRestriction(cursorPos)) {
                     continue;
@@ -134,7 +141,7 @@ public class MiningTunnelFinder {
                 skippedUnloadedSegments++;
                 continue;
             }
-            BlockPos found = searchColumn(level, chunk, x, z, yTop, yBottom, exclude, tool, offhand);
+            BlockPos found = searchColumn(level, chunk, x, z, yTop, yBottom, exclude, tool, offhand, targets, tools);
             if (found != null) {
                 emptyPasses = 0;
                 return Optional.of(found);
@@ -151,7 +158,8 @@ public class MiningTunnelFinder {
      */
     private BlockPos searchColumn(ServerLevel level, LevelChunk chunk, int x, int z,
                                   int yTop, int yBottom, Set<BlockPos> exclude,
-                                  ItemStack tool, ItemStack offhand) {
+                                  ItemStack tool, ItemStack offhand,
+                                  MiningConfig.TargetRules targets, MiningConfig.ToolRules tools) {
         LevelChunkSection[] sections = chunk.getSections();
         // 1.18+ 的世界最低点是 y=-64，段落下标必须减去 minSection，不能直接用 y>>4：
         // 否则地下（y<0）会算出负数下标，循环一次都不执行 —— 表现就是"整轮扫描什么都没找到"，
@@ -166,20 +174,21 @@ public class MiningTunnelFinder {
                 continue;
             }
             // maybeHas 走调色板：false ⇒ 该段确定没有匹配方块（true 只是"可能有"）
-            if (!section.maybeHas(state -> MiningValidator.isTarget(state))) {
+            if (!section.maybeHas(state -> MiningValidator.isTarget(state, targets))) {
                 continue;
             }
             int sectionCoord = index + minSectionCoord;
             int segTop = Math.min(yTop, (sectionCoord << 4) + 15);
             int segBottom = Math.max(yBottom, sectionCoord << 4);
             for (int y = segTop; y >= segBottom; y--) {
-                cursorPos.set(x, y, z);
-                if (exclude.contains(cursorPos)) {
+                // 段内使用局部坐标，负坐标同样取低 4 位。仅在命中时构造世界坐标。
+                var state = section.getBlockState(x & 15, y & 15, z & 15);
+                if (!MiningValidator.isTarget(state, targets)) {
                     continue;
                 }
-                if (MiningValidator.isTargetBreakable(level, cursorPos, tool, offhand)) {
-                    result = cursorPos.immutable();
-                    return result;
+                cursorPos.set(x, y, z);
+                if (!exclude.contains(cursorPos) && MiningValidator.canMineTarget(state, tool, offhand, targets, tools)) {
+                    return cursorPos.immutable();
                 }
             }
         }
@@ -224,22 +233,25 @@ public class MiningTunnelFinder {
     /** 搜索半径可能在配置里被改过，偏移表需要重建。 */
     private void rebuildOffsetsIfNeeded() {
         int radius = MiningConfig.searchRadiusBlocks();
-        if (offsetsRadius != radius) {
-            offsetsRadius = radius;
-            generateOffsets();
+        if (order == null || order.radius() != radius) {
+            order = orderFor(radius);
+            cursor = 0;
         }
     }
 
-    /** 生成半径内的全部水平偏移，并按距离升序排列。 */
-    private void generateOffsets() {
-        offsets.clear();
-        int radius = offsetsRadius;
+    private static synchronized SearchOrder orderFor(int radius) {
+        if (sharedOrder != null && sharedOrder.radius() == radius) {
+            return sharedOrder;
+        }
+        int width = 2 * radius + 1;
+        List<Offset> offsets = new ArrayList<>(width * width);
         for (int dx = -radius; dx <= radius; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
-                offsets.add(new int[]{dx, dz});
+                offsets.add(new Offset(dx, dz));
             }
         }
-        offsets.sort(Comparator.comparingInt(o -> o[0] * o[0] + o[1] * o[1]));
-        cursor = 0;
+        offsets.sort(Comparator.comparingInt(Offset::distanceSquared));
+        sharedOrder = new SearchOrder(radius, List.copyOf(offsets));
+        return sharedOrder;
     }
 }
