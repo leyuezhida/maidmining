@@ -1,6 +1,12 @@
 package com.leyue.maidmining.gametest;
 
 import com.leyue.maidmining.MaidMiningMod;
+import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.leyue.maidmining.act.MiningSafety;
+import com.leyue.maidmining.act.TunnelAdvancer;
+import com.leyue.maidmining.act.VerticalMover;
+import com.leyue.maidmining.act.DigExecutor;
+import com.leyue.maidmining.mining.MiningClaims;
 import com.leyue.maidmining.cfg.ConfigIdList;
 import com.leyue.maidmining.cfg.MiningConfig;
 import com.leyue.maidmining.cfg.MiningConfigSpec;
@@ -574,6 +580,186 @@ public class MiningValidatorGameTests {
                 List.of("minecraft:gravel", "minecraft:not_a_real_block"));
         helper.assertTrue(blocks.size() == 1 && blocks.contains(Blocks.GRAVEL),
                 "无效 id 应被静默跳过，只留下沙砾");
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE)
+    public static void safeDescent(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var maid = EnchantmentGameTests.spawnMaid(helper, 2, 3, 2);
+        BlockPos floor = maid.blockPosition().below();
+        helper.setBlock(2, 2, 2, Blocks.STONE);
+        helper.setBlock(2, 1, 2, Blocks.AIR);
+        helper.assertTrue(DigExecutor.dig(level, maid, floor) == BreakResult.PROTECTED, "禁止挖穿洞顶");
+        helper.assertTrue(level.getBlockState(floor).is(Blocks.STONE), "脚下支撑不能消失");
+        helper.setBlock(2, 1, 2, Blocks.LAVA);
+        helper.assertTrue(!MiningSafety.safeDig(level, maid, floor), "下方是岩浆");
+        helper.setBlock(2, 1, 2, Blocks.STONE);
+        helper.assertTrue(MiningSafety.safeDig(level, maid, floor), "可安全下降一格");
+        helper.setBlock(3, 2, 2, Blocks.LAVA);
+        helper.assertTrue(!MiningSafety.safeDig(level, maid, floor), "侧面岩浆会灌入");
+        helper.assertTrue(!MiningSafety.floor(level, new BlockPos(floor.getX(), level.getMinBuildHeight()-1,
+                floor.getZ())), "世界底部没有落脚点");
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE)
+    public static void safeLandingAndOtherMaid(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var maid = EnchantmentGameTests.spawnMaid(helper, 1, 2, 1);
+        var other = EnchantmentGameTests.spawnMaid(helper, 3, 2, 3);
+        BlockPos feet = other.blockPosition();
+        helper.setBlock(3, 1, 3, Blocks.AIR);
+        helper.assertTrue(!VerticalMover.canStandAt(level, maid, feet), "禁止传送到悬空格");
+        helper.setBlock(3, 1, 3, Blocks.MAGMA_BLOCK);
+        helper.assertTrue(!VerticalMover.canStandAt(level, maid, feet), "岩浆块不能当作安全落点");
+        helper.setBlock(3, 1, 3, Blocks.STONE);
+        helper.assertTrue(VerticalMover.canStandAt(level, maid, feet), "石头可以落脚");
+        helper.assertTrue(!MiningSafety.safeDig(level, maid, feet.below()), "保护另一女仆的脚下支撑");
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE)
+    public static void claimLifecycle(GameTestHelper helper) {
+        var claims = new MiningClaims();
+        var a = java.util.UUID.randomUUID();
+        var b = java.util.UUID.randomUUID();
+        var p = BlockPos.ZERO;
+        helper.assertTrue(claims.reserve(p, a, 0) && !claims.reserve(p, b, 1), "不能抢占");
+        claims.release(p, b);
+        helper.assertTrue(claims.reserve(p, a, 30) && !claims.reserve(p, b, 41), "续期");
+        helper.assertTrue(claims.reserve(p, b, 71), "过期释放");
+        claims.release(p, b);
+        helper.assertTrue(claims.reserve(p, a, 72), "主动释放");
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE)
+    public static void boundedDetour(GameTestHelper helper) {
+        BlockPos start = BlockPos.ZERO;
+        BlockPos first = TunnelAdvancer.detour(start, p -> !p.equals(start.east()), start.east(2)::equals);
+        helper.assertTrue(start.north().equals(first) || start.south().equals(first), "绕开正前方障碍");
+        helper.assertTrue(TunnelAdvancer.detour(start, p -> true, start.east(7)::equals) == null, "搜索应有界");
+        helper.succeed();
+    }
+
+    private static class TestMiner extends MiningTunnelBehavior {
+        void begin(GameTestHelper helper, EntityMaid maid) {
+            start(helper.getLevel(), maid, 0);
+        }
+
+        void step(GameTestHelper helper, EntityMaid maid) {
+            tick(helper.getLevel(), maid, 1);
+        }
+    }
+
+    @GameTest(template = TEMPLATE)
+    public static void rescueFromLavaAndVoid(GameTestHelper helper) {
+        var maid = EnchantmentGameTests.spawnMaid(helper, 1, 2, 1);
+        helper.setBlock(1, 1, 1, Blocks.STONE);
+        BlockPos anchor = maid.blockPosition();
+        var miner = new TestMiner();
+        miner.begin(helper, maid);
+        maid.setOnGround(true);
+        miner.step(helper, maid);
+        helper.setBlock(3, 2, 3, Blocks.LAVA);
+        BlockPos lava = helper.absolutePos(new BlockPos(3, 2, 3));
+        maid.setPos(lava.getX() + 0.5, lava.getY(), lava.getZ() + 0.5);
+        miner.step(helper, maid);
+        helper.assertTrue(anchor.equals(maid.blockPosition()), "接触岩浆后应回到安全位置");
+        maid.setPos(maid.getX(), helper.getLevel().getMinBuildHeight() - 2, maid.getZ());
+        maid.setDeltaMovement(0, -1, 0);
+        miner.step(helper, maid);
+        helper.assertTrue(anchor.equals(maid.blockPosition()) && maid.getDeltaMovement().y == 0, "虚空救援并清除下坠速度");
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE)
+    public static void continueVeinBeforeRescan(GameTestHelper helper) {
+        var maid = EnchantmentGameTests.spawnMaid(helper, 2, 2, 2);
+        maid.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, ironPickaxe());
+        helper.setBlock(2, 1, 2, Blocks.COAL_ORE);
+        helper.setBlock(3, 2, 2, Blocks.DIAMOND_ORE);
+        helper.setBlock(3, 2, 3, Blocks.DEEPSLATE_DIAMOND_ORE);
+        var miner = new TestMiner();
+        miner.begin(helper, maid);
+        BlockPos first = helper.absolutePos(new BlockPos(3, 2, 2));
+        miner.blackboard().lockTarget(first);
+        miner.step(helper, maid);
+        miner.step(helper, maid);
+        helper.assertTrue(helper.getLevel().getBlockState(first).isAir(), "第一块钻石矿应已挖掉");
+        miner.step(helper, maid);
+        helper.assertTrue(helper.absolutePos(new BlockPos(3, 2, 3)).equals(miner.blackboard().target()),
+                "优先同矿脉的深板岩钻石矿");
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE)
+    public static void minersRespectReservations(GameTestHelper helper) {
+        var a = EnchantmentGameTests.spawnMaid(helper, 1, 2, 2);
+        var b = EnchantmentGameTests.spawnMaid(helper, 3, 2, 2);
+        helper.setBlock(2, 2, 2, Blocks.DIAMOND_ORE);
+        BlockPos ore = helper.absolutePos(new BlockPos(2, 2, 2));
+        var first = new TestMiner();
+        var second = new TestMiner();
+        a.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, ironPickaxe());
+        b.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, ironPickaxe());
+        first.begin(helper, a);
+        second.begin(helper, b);
+        first.blackboard().lockTarget(ore);
+        second.blackboard().lockTarget(ore);
+        first.step(helper, a);
+        second.step(helper, b);
+        helper.assertTrue(second.blackboard().target() == null, "后到的女仆应重新寻矿");
+        helper.assertTrue(DigExecutor.dig(helper.getLevel(), b, ore) == BreakResult.PROTECTED,
+                "开路也不应挖掉已经预约的矿石");
+        first.step(helper, a);
+        helper.assertTrue(helper.getLevel().getBlockState(ore).isAir(), "预约者正常完成开采");
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE)
+    public static void walkAroundPit(GameTestHelper helper) {
+        var maid = EnchantmentGameTests.spawnMaid(helper, 1, 2, 2);
+        helper.setBlock(1, 1, 2, Blocks.STONE);
+        helper.setBlock(2, 1, 2, Blocks.AIR);
+        helper.setBlock(2, 0, 2, Blocks.AIR);
+        helper.setBlock(1, 1, 1, Blocks.STONE);
+        helper.setBlock(2, 1, 1, Blocks.STONE);
+        helper.setBlock(1, 1, 3, Blocks.AIR);
+        helper.setBlock(3, 2, 2, Blocks.DIAMOND_ORE);
+        var miner = new TestMiner();
+        miner.begin(helper, maid);
+        maid.setOnGround(true);
+        miner.blackboard().lockTarget(helper.absolutePos(new BlockPos(3, 2, 2)));
+        TunnelAdvancer.advance(helper.getLevel(), maid, miner.blackboard(), miner);
+        helper.assertTrue(helper.absolutePos(new BlockPos(1, 2, 1)).equals(miner.blackboard().pendingStep()),
+                "前方悬空时应从侧面绕行");
+        helper.assertTrue(helper.getLevel().getBlockState(maid.blockPosition().below()).is(Blocks.STONE),
+                "绕行时保留自身支撑");
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE)
+    public static void repeatedUnreachableTargetsRetreat(GameTestHelper helper) {
+        var maid = EnchantmentGameTests.spawnMaid(helper, 1, 2, 1);
+        helper.setBlock(1, 1, 1, Blocks.STONE);
+        helper.setBlock(3, 1, 3, Blocks.STONE);
+        maid.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, ironPickaxe());
+        var miner = new TestMiner();
+        miner.begin(helper, maid);
+        BlockPos prior = maid.blockPosition();
+        maid.setOnGround(true);
+        miner.step(helper, maid);
+        BlockPos ledge = helper.absolutePos(new BlockPos(3, 2, 3));
+        maid.setPos(ledge.getX()+0.5, ledge.getY(), ledge.getZ()+0.5);
+        for (int i = 0; i < 4; i++) {
+            miner.blackboard().lockTarget(prior.above(i));
+            miner.abandon("no safe local route");
+            miner.step(helper, maid);
+            if (i < 3) helper.assertTrue(ledge.equals(maid.blockPosition()), "premature retreat");
+        }
+        helper.assertTrue(prior.equals(maid.blockPosition()), "return to previous verified footing");
         helper.succeed();
     }
 }

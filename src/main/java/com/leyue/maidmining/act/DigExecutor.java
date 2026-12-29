@@ -14,6 +14,11 @@ import net.minecraft.core.Holder;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.phys.AABB;
+import java.lang.ref.WeakReference;
+import java.util.WeakHashMap;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.neoforge.common.util.FakePlayer;
 import net.neoforged.neoforge.common.util.FakePlayerFactory;
@@ -52,6 +57,35 @@ import java.util.List;
  * 「女仆应能长期连续挖矿」的设定；需要时可在配置里打开。
  */
 public final class DigExecutor {
+
+    // 每名女仆仅跟踪最近一堆石料。弱引用避免让卸载的实体或世界继续驻留。
+    private static final WeakHashMap<EntityMaid, WeakReference<ItemEntity>> LAST_RUBBLE = new WeakHashMap<>();
+
+    public static void dropOverflow(ServerLevel level, EntityMaid maid, BlockPos pos, ItemStack stack) {
+        Block.popResource(level, pos, stack);
+        if (!(stack.is(Items.COBBLED_DEEPSLATE) || stack.is(Items.COBBLESTONE) || stack.is(Items.TUFF)
+                || stack.is(Items.NETHERRACK) || stack.is(Items.GRAVEL) || stack.is(Items.DIRT))) return;
+
+        // 只接受本次原版掉落函数刚生成的同一对象。掉落被取消、截获或替换时不做合并。
+        var spawned = level.getEntitiesOfClass(ItemEntity.class, new AABB(pos),
+                e -> e.isAlive() && e.tickCount == 0 && e.getItem() == stack);
+        if (spawned.size() != 1) return;
+        ItemEntity fresh = spawned.get(0);
+        if (fresh.getOwner() != null || fresh.hasCustomName()) return;
+        var ref = LAST_RUBBLE.get(maid);
+        ItemEntity previous = ref == null ? null : ref.get();
+        if (previous != null && previous != fresh && previous.isAlive() && previous.level() == level
+                && previous.getOwner() == null && !previous.hasCustomName() && previous.getAge() <= 100
+                && previous.distanceToSqr(fresh) <= 16 && ItemStack.isSameItemSameComponents(previous.getItem(), stack)
+                && previous.getItem().getCount() <= stack.getMaxStackSize() - stack.getCount()) {
+            ItemStack merged = previous.getItem().copy();
+            merged.grow(stack.getCount());
+            previous.setItem(merged);
+            fresh.discard();
+            return;
+        }
+        LAST_RUBBLE.put(maid, new WeakReference<>(fresh));
+    }
 
     private DigExecutor() {
     }
@@ -95,6 +129,10 @@ public final class DigExecutor {
         boolean verbose = MiningConfig.logDebugEnabled();
 
         // 1) 世界侧判定：空气 / 基岩 / 流体 / 超硬
+        if (com.leyue.maidmining.mining.MiningClaims.in(level).heldByOther(pos, maid.getUUID(), level.getGameTime())
+                || !MiningSafety.safeDig(level, maid, pos)) {
+            return BreakResult.PROTECTED;
+        }
         BreakResult pre = MiningValidator.classifyDig(level, pos, tool);
         if (pre != BreakResult.SUCCESS) {
             logDigFailure(verbose, maid, pos, level, tool, "classify=" + pre);
@@ -244,7 +282,7 @@ public final class DigExecutor {
             // 物品守恒：整叠进背包，装不下的落地，然后把源槽清空
             ItemStack remainder = MaidInventory.insert(maid, stack.copy());
             if (!remainder.isEmpty()) {
-                Block.popResource(level, pos, remainder);
+                dropOverflow(level, maid, pos, remainder);
             }
             fakePlayer.getInventory().items.set(slot, ItemStack.EMPTY);
         }
@@ -264,7 +302,7 @@ public final class DigExecutor {
             }
             ItemStack remainder = MaidInventory.insert(maid, drop);
             if (!remainder.isEmpty()) {
-                Block.popResource(level, pos, remainder);
+                dropOverflow(level, maid, pos, remainder);
             }
         }
         // 经验球照常掉落（与玩家破坏一致）；传真实工具栈，精准采集的 XP 规则才正确

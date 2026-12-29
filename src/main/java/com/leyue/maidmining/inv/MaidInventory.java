@@ -42,15 +42,13 @@ public final class MaidInventory {
     private MaidInventory() {
     }
 
-    /**
-     * 可写背包：{@code getAvailableInv(false)}。
-     * <p>
-     * 已核实的字节码：它返回 {@code MaidInvWrapper(handsInvWrapper, RangedWrapper(maidInv, 0, N))}，
-     * 其中 N 是当前背包类型的可用槽位数——<b>不是 36</b>。
-     * 这正是 TLM 自己塞战利品用的容器，用它可以避免写入玩家不可见的槽位。
-     */
+    /** 只写入已解锁的背包格。副手是矿种过滤器，不能拿来存放溢出物。 */
     public static CombinedInvWrapper writableInv(EntityMaid maid) {
-        return maid.getAvailableInv(false);
+        return maid.getAvailableBackpackInv();
+    }
+
+    public static boolean fitsBackpack(EntityMaid maid, ItemStack stack) {
+        return ItemHandlerHelper.insertItemStacked(writableInv(maid), stack, true).isEmpty();
     }
 
     /** 只读的背包视图（垫脚建材挑选等场景要用到全部槽位，但展示位必须排除）。 */
@@ -126,7 +124,7 @@ public final class MaidInventory {
                 continue;
             }
             // 需要「有碰撞体积、能站上去」的方块
-            if (block.defaultBlockState().getCollisionShape(level, pos).isEmpty()) {
+            if (!com.leyue.maidmining.act.MiningSafety.stable(level, pos, block.defaultBlockState())) {
                 continue;
             }
             return slot;

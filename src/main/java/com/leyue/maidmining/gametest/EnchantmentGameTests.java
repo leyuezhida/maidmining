@@ -55,7 +55,7 @@ public class EnchantmentGameTests {
      * 而这正是本组用例要测的部分。
      */
     @SuppressWarnings("deprecation") // BuiltInRegistries 在新版迁移到 Registries，1.20.1 上仍可用
-    private static EntityMaid spawnMaid(GameTestHelper helper, int x, int y, int z) {
+    static EntityMaid spawnMaid(GameTestHelper helper, int x, int y, int z) {
         EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getOptional(MAID_ID)
                 .orElseThrow(() -> new IllegalStateException(
                         "TLM maid entity not found; is touhou_little_maid loaded?"));

@@ -69,6 +69,11 @@ public final class MiningBlackboard {
 
     /** 最近一次下发的水平"下一格"。 */
     private BlockPos pendingStep;
+    private final java.util.Deque<BlockPos> detour = new java.util.ArrayDeque<>();
+
+    public java.util.Deque<BlockPos> detour() {
+        return detour;
+    }
     /** 位置连续未变的 tick 数。 */
     private int stationaryTicks;
     private double lastX;
@@ -390,6 +395,8 @@ public final class MiningBlackboard {
      * 刻意保留黑名单与失败计数——它们跨目标有效（见 {@link #backToSearch()}）。
      */
     public void lockTarget(BlockPos pos) {
+        detour.clear();
+        wallBlocks.clear();
         this.target = pos;
         this.state = MiningState.DIG;
         this.digTimer = 0;
@@ -417,6 +424,7 @@ public final class MiningBlackboard {
      */
     public void backToSearch() {
         state = MiningState.SEARCH;
+        detour.clear();
         timer = 0;
         target = null;
         lastMined = null;
@@ -465,6 +473,7 @@ public final class MiningBlackboard {
         noPickaxeWarned = false;
         failedTargets.clear();
         failCounts.clear();
+        detour.clear();
         wallBlocks.clear();
     }
 }

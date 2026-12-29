@@ -383,7 +383,13 @@ public final class MiningValidator {
     public static boolean isTargetBreakable(ServerLevel level, BlockPos pos, ItemStack tool, ItemStack offhand,
                                             MiningConfig.TargetRules targets, MiningConfig.ToolRules tools) {
         BlockState state = level.getBlockState(pos);
-        if (!isTarget(state, targets) || !canBreak(state, tool, tools)) {
+        return isTarget(state, targets) && canMineTarget(state, tool, offhand, targets, tools);
+    }
+
+    /** 调用方已确认是目标方块，这里只判断工具与副手限制。 */
+    static boolean canMineTarget(BlockState state, ItemStack tool, ItemStack offhand,
+                                 MiningConfig.TargetRules targets, MiningConfig.ToolRules tools) {
+        if (!canBreak(state, tool, tools)) {
             return false;
         }
         boolean explicit = targets.mode() != MiningConfigSpec.TargetMode.ORES

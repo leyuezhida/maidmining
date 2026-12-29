@@ -1,6 +1,9 @@
 package com.leyue.maidmining;
 
 import com.leyue.maidmining.cfg.MiningConfig;
+import com.leyue.maidmining.inv.MaidInventory;
+import com.leyue.maidmining.task.MiningTask;
+import com.github.tartaricacid.touhoulittlemaid.api.event.MaidPickupEvent;
 import com.leyue.maidmining.cfg.MiningConfigSpec;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
@@ -49,6 +52,17 @@ public class MaidMiningMod {
         }
         // 标签重载后要清掉矿石/建材缓存（MM-103 / MM-702）
         NeoForge.EVENT_BUS.register(this);
+    }
+
+    // TLM 自动拾取也会尝试把溢出物放进空副手。模拟寻路和实际拾取都要检查。
+    @SubscribeEvent
+    public void protectMiningFilter(MaidPickupEvent.ItemResultPre event) {
+        var maid = event.getMaid();
+        if (maid.getTask() instanceof MiningTask && maid.getOffhandItem().isEmpty()
+                && !MaidInventory.fitsBackpack(maid, event.getEntityItem().getItem())) {
+            event.setCanPickup(false);
+            event.setCanceled(true);
+        }
     }
 
     private void commonSetup(final FMLCommonSetupEvent event) {

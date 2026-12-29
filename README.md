@@ -12,8 +12,10 @@
 
 This branch is the **Minecraft 1.21.1 / NeoForge** build. The feature set is identical to the 1.20.1 Forge build on `main`; only the platform APIs differ.
 
-- 3×3 chunk search radius, with configurable reach
-- Automatic tunnel digging to reach targets
+- A configurable horizontal search radius of 48 blocks by default
+- Automatic tunneling with short detours around pits and obstacles
+- Adjacent-vein mining and separate target reservations for each maid
+- Checks for unstable footing, falling gravel and spreading lava
 - **Configurable tool & target lists** — ores only by default; add any mineable block or tool
 - **A real in-game config screen** — sliders, toggles, and a searchable, icon-based list editor (no Cloth Config needed)
 - **Enchanted pickaxes work as expected** — Fortune increases yield, Silk Touch keeps the block itself
@@ -27,21 +29,27 @@ This branch is the **Minecraft 1.21.1 / NeoForge** build. The feature set is ide
 
 *Picking target blocks by name or registry id, straight from the block registry.*
 
+## Mining safety in 1.1.1
+
+Maids check their footing before digging down and can retreat after repeated route failures. During mining, emergency recovery looks for a safe loaded position if a maid is buried, runs low on air, falls too far or enters lava. Damage is still possible. Leave room in the backpack so valuable drops do not end up on the ground.
+
+女仆会沿矿脉连续开采，并分别预约矿点。下挖前会检查支撑，遇到危险时尝试回到安全位置。紧急救援依赖已加载的安全落点，仍可能受伤。背包装满后，多余的掉落物会留在地上。详见[更新日志](CHANGELOG.md)。
+
 ## Versions
 
 The mod is maintained per Minecraft version, one branch each. Both branches ship the same feature set at the same mod version.
 
 | Minecraft | Loader | Branch | Mod version | Java |
 |-----------|--------|--------|-------------|------|
-| **1.20.1** | Forge 47.4.22+ | [`main`](https://github.com/leyuezhida/maidmining/tree/main) | 1.1.0 | 17 |
-| **1.21.1** | NeoForge 21.1.219+ | [`1.21.1-neoforge`](https://github.com/leyuezhida/maidmining/tree/1.21.1-neoforge) ← you are here | 1.1.0 | 21 |
+| **1.20.1** | Forge 47.4.22+ | [`main`](https://github.com/leyuezhida/maidmining/tree/main) | 1.1.1 | 17 |
+| **1.21.1** | NeoForge 21.1.219+ | [`1.21.1-neoforge`](https://github.com/leyuezhida/maidmining/tree/1.21.1-neoforge) ← you are here | 1.1.1 | 21 |
 
 Touhou Little Maid **1.5.3+** is required in both cases (matching loader — this branch needs `1.5.3-neoforge+mc1.21.1`).
 
 ## Installation
 
 1. Install Minecraft 1.21.1 with **NeoForge 21.1.219+**
-2. Drop [Touhou Little Maid](https://www.curseforge.com/minecraft/mc-mods/touhou-little-maid) `1.5.3-neoforge+mc1.21.1` and `maidmining-1.1.0.jar` into `mods/`
+2. Drop [Touhou Little Maid](https://www.curseforge.com/minecraft/mc-mods/touhou-little-maid) `1.5.3-neoforge+mc1.21.1` and `maidmining-1.1.1-neoforge-1.21.1.jar` into `mods/`
 3. Launch, give a maid a pickaxe, and switch her task to **Mining**
 
 Also on [CurseForge](https://www.curseforge.com/minecraft/mc-mods/maid-mining) and [MC百科](https://www.mcmod.cn/class/29632.html).

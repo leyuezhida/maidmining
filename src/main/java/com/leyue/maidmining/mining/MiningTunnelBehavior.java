@@ -3,6 +3,9 @@ package com.leyue.maidmining.mining;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.leyue.maidmining.MaidMiningMod;
 import com.leyue.maidmining.act.DigExecutor;
+import com.leyue.maidmining.act.MiningSafety;
+import net.minecraft.tags.FluidTags;
+import java.util.LinkedHashSet;
 import com.leyue.maidmining.act.Scaffolder;
 import com.leyue.maidmining.act.TunnelAdvancer;
 import com.leyue.maidmining.act.VerticalMover;
@@ -69,6 +72,160 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
     private int loggedEmptyPass;
     /** 是否处于低血撤退状态（只在状态切换时提示一次）。 */
     private boolean retreating;
+    private final LinkedHashSet<BlockPos> vein = new LinkedHashSet<>();
+    private BlockPos safeAnchor;
+    private final java.util.ArrayDeque<BlockPos> trail = new java.util.ArrayDeque<>();
+    private int blockedTicks;
+    private BlockPos watchPos;
+    private int watchMined;
+    private int watchAbandoned;
+    private MiningClaims claims;
+
+    private void releaseClaim() {
+        if (claims != null && board.target() != null) claims.release(board.target(), currentMaid.getUUID());
+    }
+
+    private void rememberVein(ServerLevel level, BlockPos mined, BlockState original) {
+        String material = MiningValidator.oreMaterialOf(original);
+        for (BlockPos pos : BlockPos.betweenClosed(mined.offset(-1, -1, -1), mined.offset(1, 1, 1))) {
+            if (vein.size() >= 64) break;
+            if (pos.equals(mined) || !MiningSafety.loaded(level, pos)) continue;
+            BlockState state = level.getBlockState(pos);
+            if (state.is(original.getBlock()) || (material != null && material.equals(MiningValidator.oreMaterialOf(state)))) {
+                vein.add(pos.immutable());
+            }
+        }
+    }
+
+    private Optional<BlockPos> nextVein(ServerLevel level, EntityMaid maid) {
+        BlockPos feet = maid.blockPosition();
+        BlockPos best = null;
+        for (var it = vein.iterator(); it.hasNext();) {
+            BlockPos p = it.next();
+            int dy = p.getY() - feet.getY();
+            if (board.failedTargets().contains(p) || !MiningSafety.loaded(level, p)
+                    || Math.abs(p.getX() - feet.getX()) > MiningConfig.searchRadiusBlocks()
+                    || Math.abs(p.getZ() - feet.getZ()) > MiningConfig.searchRadiusBlocks()
+                    || dy > MiningConfig.searchHeightUp() || dy < -MiningConfig.searchHeightDown()
+                    || (MiningConfig.respectRestriction() && maid.hasRestriction() && !maid.isWithinRestriction(p))
+                    || claims.heldByOther(p, maid.getUUID(), level.getGameTime())
+                    || !MiningValidator.isTargetBreakable(level, p, maid.getMainHandItem(), maid.getOffhandItem())) {
+                it.remove();
+            } else if (best == null || feet.distSqr(p) < feet.distSqr(best)) {
+                best = p;
+            }
+        }
+        if (best != null) vein.remove(best);
+        return Optional.ofNullable(best);
+    }
+
+    private static boolean dryLanding(ServerLevel level, EntityMaid maid, BlockPos p) {
+        if (!VerticalMover.canStandAt(level, maid, p)) return false;
+        for (int i = 0; i < VerticalMover.requiredHeight(maid); i++) {
+            if (!level.getFluidState(p.above(i)).isEmpty()) return false;
+        }
+        return true;
+    }
+
+    private static BlockPos safeNearby(ServerLevel level, EntityMaid maid, BlockPos center) {
+        for (BlockPos p : BlockPos.withinManhattan(center, 3, 4, 3)) {
+            if (dryLanding(level, maid, p)) return p.immutable();
+        }
+        return null;
+    }
+
+    /** 导航停止并不会清掉 MoveControl 已经下发的前进指令。 */
+    private static void brake(EntityMaid maid) {
+        maid.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
+        maid.getBrain().eraseMemory(MemoryModuleType.PATH);
+        maid.getNavigation().stop();
+        maid.getMoveControl().setWantedPosition(maid.getX(), maid.getY(), maid.getZ(), 0);
+        maid.setSpeed(0);
+        maid.setZza(0);
+        maid.setXxa(0);
+        maid.setDeltaMovement(0, maid.getDeltaMovement().y, 0);
+    }
+
+    /** 紧急救援独立于爬升超时传送。每次都重新验证旧落点，防止支撑已被挖掉。 */
+    private boolean guardMovement(ServerLevel level, EntityMaid maid) {
+        BlockPos feet = maid.blockPosition();
+        boolean lava = maid.isInLava() || level.getFluidState(feet).is(FluidTags.LAVA);
+        boolean trapped = maid.isInWall() || (maid.isUnderWater() && maid.getAirSupply() < 60);
+        boolean lavaApproaching = false;
+        if (!lava && maid.onGround() && board.timer() % 5 == 0) {
+            for (var side : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+                BlockPos adjacent = feet.relative(side);
+                if (MiningSafety.loaded(level, adjacent) && level.getFluidState(adjacent).is(FluidTags.LAVA)) {
+                    lavaApproaching = true;
+                    break;
+                }
+            }
+        }
+        if (lava || lavaApproaching || trapped || feet.getY() <= level.getMinBuildHeight()
+                || (!maid.onGround() && !maid.isInWater()
+                    && (maid.fallDistance > 3 || level.getFluidState(feet.below()).is(FluidTags.LAVA)))) {
+            toSearch();
+            BlockPos dest = null;
+            for (BlockPos anchor : trail) {
+                if (dryLanding(level, maid, anchor)) {
+                    dest = anchor;
+                    break;
+                }
+            }
+            if (dest == null) {
+                BlockPos center = new BlockPos(feet.getX(), Math.max(feet.getY(), level.getMinBuildHeight() + 1), feet.getZ());
+                dest = safeNearby(level, maid, center);
+                LivingEntity owner = maid.getOwner();
+                if (dest == null && owner != null && owner.level() == level && owner.isAlive()) {
+                    dest = safeNearby(level, maid, owner.blockPosition());
+                }
+            }
+            if (dest != null) {
+                maid.setDeltaMovement(0, 0, 0);
+                maid.teleportTo(dest.getX() + 0.5, dest.getY(), dest.getZ() + 0.5);
+                brake(maid);
+                maid.resetFallDistance();
+                if (lava) maid.clearFire();
+            }
+            return false;
+        }
+        // 原版导航有惯性，走到边缘的这一 tick 可能仍显示 onGround。
+        // 只纠正平移越界，不干预主动下挖、跳跃或正常落地。
+        if (board.state() == MiningState.DIG && safeAnchor != null
+                && feet.getY() == safeAnchor.getY() && feet.distSqr(safeAnchor) <= 2
+                && !MiningSafety.floor(level, feet.below()) && !maid.isInWater()
+                && maid.getDeltaMovement().y <= 0 && VerticalMover.canStandAt(level, maid, safeAnchor)) {
+            board.recordWall(feet);
+            maid.setPos(safeAnchor.getX() + 0.5, safeAnchor.getY(), safeAnchor.getZ() + 0.5);
+            brake(maid);
+            maid.setDeltaMovement(0, 0, 0);
+            board.pendingStep(null);
+            mover.end();
+            return false;
+        }
+        if (maid.onGround() && !feet.equals(safeAnchor) && dryLanding(level, maid, feet)) {
+            safeAnchor = feet.immutable();
+            trail.remove(safeAnchor);
+            trail.addFirst(safeAnchor);
+            if (trail.size() > 16) trail.removeLast();
+        }
+        BlockPos step = board.pendingStep();
+        if (step != null && feet.equals(step)) {
+            // 到达本步后刹车，避免下一次决策前沿旧方向冲出通道。
+            brake(maid);
+            mover.end();
+            board.pendingStep(null);
+            board.endClimb();
+            board.resetStationary();
+        } else if (step != null && (!VerticalMover.canStandAt(level, maid, step) || feet.distSqr(step) > 2)) {
+            board.recordWall(step);
+            board.pendingStep(null);
+            maid.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
+            maid.getNavigation().stop();
+            mover.end();
+        }
+        return true;
+    }
 
     public MiningTunnelBehavior() {
         super(Map.<net.minecraft.world.entity.ai.memory.MemoryModuleType<?>, MemoryStatus>of(),
@@ -80,6 +237,43 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
         return board;
     }
 
+    /** 单矿点计时会因换目标而清零。另行识别困在同一小片区域反复换矿的情况。 */
+    private boolean recoverBlockedMiner(ServerLevel level, EntityMaid maid) {
+        BlockPos feet = maid.blockPosition();
+        if (watchPos == null || watchPos.distSqr(feet) > 16 || watchMined != board.oresMined()) {
+            watchPos = feet.immutable();
+            watchMined = board.oresMined();
+            watchAbandoned = board.targetsAbandoned();
+            blockedTicks = 0;
+        }
+        // 长距离重新搜索不计入单矿超时。连续放弃四个目标时直接尝试脱困，
+        // 避免在孤立的平台上反复扫描整片矿区。
+        boolean failedRoutes = board.targetsAbandoned() - watchAbandoned >= 4;
+        if (!failedRoutes && (board.target() == null || ++blockedTicks < MiningConfig.maxNoProgressTicks())) {
+            return false;
+        }
+        watchAbandoned = board.targetsAbandoned();
+        blockedTicks = 0;
+        if (!MiningConfig.allowTeleportFallback()) return false;
+        // 从较早的站位往回检查，避免只在同一个台阶两端来回切换。
+        var candidates = trail.descendingIterator();
+        while (candidates.hasNext()) {
+            BlockPos prior = candidates.next();
+            double dist = prior.distSqr(feet);
+            if (dist <= 4 || dist > 64 || !dryLanding(level, maid, prior)) continue;
+            if (MiningConfig.respectRestriction() && maid.hasRestriction() && !maid.isWithinRestriction(prior)) continue;
+            if (board.target() != null) abandonTarget("blocked across targets");
+            else toSearch();
+            watchAbandoned = board.targetsAbandoned();
+            maid.teleportTo(prior.getX() + 0.5, prior.getY(), prior.getZ() + 0.5);
+            brake(maid);
+            maid.setDeltaMovement(0, 0, 0);
+            maid.resetFallDistance();
+            return true;
+        }
+        return false;
+    }
+
     @Override
     protected boolean canStillUse(ServerLevel level, EntityMaid maid, long gameTime) {
         return true;
@@ -88,6 +282,11 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
     @Override
     protected void start(ServerLevel level, EntityMaid maid, long gameTime) {
         currentMaid = maid;
+        claims = MiningClaims.in(level);
+        safeAnchor = watchPos = null;
+        trail.clear();
+        blockedTicks = watchMined = 0;
+        vein.clear();
         board.reset();
         // 记录碰撞箱与推导出的隧道净高：既便于实机核对，也是 §1.5-B 的可观测证据
         MaidMiningMod.LOGGER.info("[MaidMining] Session start maid={} bbHeight={} tunnelHeight={}",
@@ -100,6 +299,8 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
         maid.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
         maid.getNavigation().stop();
         // 工具是"借"到主手的，停止时归还（MM-604）
+        releaseClaim();
+        mover.end();
         ToolManager.putBack(maid);
     }
 
@@ -107,6 +308,12 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
     protected void tick(ServerLevel level, EntityMaid maid, long gameTime) {
         currentMaid = maid;
         board.tickTimer();
+        if (!guardMovement(level, maid)) return;
+        if (board.target() != null && (!MiningSafety.loaded(level, board.target())
+                || !claims.reserve(board.target(), maid.getUUID(), level.getGameTime()))) {
+            toSearch();
+            return;
+        }
 
         // 安全优先：低血时停止一切挖掘（safety.minHealthRetreat，此前只有配置没有实现）
         if (retreatIfHurt(maid)) {
@@ -114,6 +321,7 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
         }
 
         // 无进展看门狗：兜住「顶墙空转」「贴着基岩上爬」这类死循环（MM-306）
+        if (recoverBlockedMiner(level, maid)) return;
         if (board.target() != null && !tickProgressWatchdog(level, maid)) {
             return;
         }
@@ -126,6 +334,7 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
 
         // 发呆检测：代码以为在掘进、女仆却一步没动（根因是寻路器抹掉走位目标）
         tickStationaryWatch(level, maid);
+        if (mover.isClimbing()) return;
 
         if (board.timer() % 20 == 0) {
             // 按「当前目标」挑工具（MM-1102）：挖沙砾要铲、挖石头要镐。
@@ -211,8 +420,8 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
             return;
         }
 
-        Optional<BlockPos> found = finder.findNearestTarget(level, maid, maid.getMainHandItem(),
-                maid.getOffhandItem(), board.failedTargets());
+        Optional<BlockPos> found = nextVein(level, maid).or(() ->
+                finder.findNearestTarget(level, maid, maid.getMainHandItem(), maid.getOffhandItem(), board.failedTargets()));
         if (found.isEmpty()) {
             warnEmptyScanOnce(level, maid);
             followOwnerIfIdle(maid);
@@ -224,11 +433,14 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
         if (MiningConfig.skipNearBedrock() && MiningValidator.isNearBedrock(level, candidate)) {
             board.failedTargets().add(candidate);
             board.countSkippedNearBedrock();
-            MaidMiningMod.LOGGER.info("[MaidMining] Skipped bedrock-near target ({},{},{}) maid={}",
+            if (MiningConfig.logDebugEnabled()) MaidMiningMod.LOGGER.info("[MaidMining] Skipped bedrock-near target ({},{},{}) maid={}",
                     candidate.getX(), candidate.getY(), candidate.getZ(), maid.getId());
             return;
         }
 
+        if (!claims.reserve(candidate, maid.getUUID(), level.getGameTime())) return;
+        maid.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
+        maid.getNavigation().stop();
         board.lockTarget(candidate);
         mover.end();
 
@@ -276,6 +488,11 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
             return false;
         }
         mover.end();
+        if (!retreating) {
+            maid.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
+            maid.getNavigation().stop();
+        }
+        releaseClaim();
         board.backToSearch();
         finder.reset();
         if (!this.retreating) {
@@ -422,10 +639,12 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
         }
         if (MiningValidator.isTargetBreakable(level, target, maid.getMainHandItem(), maid.getOffhandItem())
                 && isAdjacent(maid, target)) {
+            BlockState original = level.getBlockState(target);
             BreakResult result = DigExecutor.dig(level, maid, target);
             if (result == BreakResult.SUCCESS) {
                 board.lastMined(target);
                 board.countMined();
+                rememberVein(level, target, original);
                 if (MiningConfig.logInfoEnabled()) {
                     MaidMiningMod.LOGGER.info("[MaidMining] Mined ({},{},{}) maid={}",
                             target.getX(), target.getY(), target.getZ(), maid.getId());
@@ -534,6 +753,13 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
         if (board.bumpStationary() >= MiningConfig.stallTakeoverTicks()) {
             board.resetStationary();
             BlockPos dest = board.pendingStep();
+            if ((board.climbIsStallTakeover() && dest.equals(board.climbDest())) || !VerticalMover.canStandAt(level, maid, dest)) {
+                board.recordWall(dest);
+                board.pendingStep(null);
+                maid.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
+                maid.getNavigation().stop();
+                return;
+            }
             mover.begin(dest, maid);
             board.beginClimb(dest, maid.getY(), true);
             MaidMiningMod.LOGGER.info("[MaidMining] Stall takeover -> direct drive ({},{},{}) maid={}",
@@ -592,6 +818,7 @@ public class MiningTunnelBehavior extends Behavior<EntityMaid> implements Tunnel
                         target.getX(), target.getY(), target.getZ());
             }
         }
+        releaseClaim();
         board.backToSearch();
         mover.end();
         finder.reset();
